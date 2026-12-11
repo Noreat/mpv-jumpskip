@@ -30,8 +30,15 @@ local options = require 'mp.options'
 local user_opts = {
     enabled              = true,
     playlist_prefetch    = false,
-    auto_skip            = false,
-    auto_skip_countdown  = 0,
+    cache_enabled            = true,
+    cache_dir                = "",
+    cache_ttl_days           = 30,
+    cache_empty_ttl_days     = 3,
+    cache_max_age_days       = 180,
+    cache_max_entries        = 2000,
+    cache_duration_tolerance = 5,
+    cache_offline_only       = false,
+    auto_skip            = false,    auto_skip_countdown  = 0,
     autoskip_types       = "",
     skip_button_timeout  = 0,
 
@@ -263,6 +270,18 @@ local function validate_options()
             user_opts[key] = default
         end
     end
+
+    for _, key in ipairs({'cache_ttl_days', 'cache_empty_ttl_days', 'cache_max_age_days',
+        'cache_max_entries', 'cache_duration_tolerance'}) do
+        local value = tonumber(user_opts[key])
+        if not value or value ~= value or value < 0 then
+            log_warn('Invalid %s value; using %s', key, tostring(default_opts[key]))
+            user_opts[key] = default_opts[key]
+        else
+            user_opts[key] = value
+        end
+    end
+    if type(user_opts.cache_dir) ~= 'string' then user_opts.cache_dir = '' end
 end
 
 local configuration_loaded = false
@@ -1234,6 +1253,423 @@ local function copy_table(value)
     local copy = {}
     for key, item in pairs(value) do copy[key] = copy_table(item) end
     return copy
+end
+
+-- ==========================================================================
+-- Persistent offline segment cache
+-- Stores provider results on disk so known media can be resolved without
+-- any network request. Lookup order is:
+--   session prefetch cache  ->  disk cache (fresh)  ->  providers
+-- Stale disk entries are only used when the provider request fails.
+-- ==========================================================================
+local SEGMENT_CACHE_VERSION = 1
+local SEGMENT_CACHE_PREFIX  = 'jumpskip-cache-'
+local SEGMENT_CACHE_PATTERN = '^jumpskip%-cache%-[0-9a-f]+%.json$'
+
+local CACHE_MEDIA_FIELDS = {
+    'title', 'title_with_year', 'year', 'year_ambiguous', 'is_tv', 'season', 'episode',
+    'season_missing', 'imdb_id', 'tmdb_id', 'tvdb_id', 'mal_id', 'anilist_id', 'mal_episode',
+    'episode_numbering', 'source_season_missing', 'general_id_supplied', 'anime_episode_ambiguous',
+}
+
+local segment_cache = {
+    index  = nil,
+    dir    = nil,
+    loaded = false,
+    stats  = {hits = 0, stale = 0, misses = 0, writes = 0},
+}
+
+local function cache_norm(value)
+    if value == nil then return '' end
+    return (tostring(value):lower():gsub('%s+', ' '):gsub('^%s+', ''):gsub('%s+$', ''))
+end
+
+local function cache_int_text(value)
+    if not finite_number(value) then return '' end
+    return string.format('%d', math.floor(value + 0.5))
+end
+
+local function cache_identity(info)
+    info = info or {}
+    return {
+        imdb_id    = info.imdb_id and tostring(info.imdb_id) or nil,
+        tmdb_id    = cache_int_text(info.tmdb_id),
+        tvdb_id    = cache_int_text(info.tvdb_id),
+        mal_id     = cache_int_text(info.mal_id),
+        anilist_id = cache_int_text(info.anilist_id),
+        is_tv      = info.is_tv == true,
+        season     = cache_int_text(info.season),
+        episode    = cache_int_text(info.episode),
+        year       = cache_int_text(info.year),
+        title      = cache_norm(info.title),
+    }
+end
+
+local function cache_strong_key(identity)
+    local parts = {}
+    for _, field in ipairs({'imdb_id', 'tmdb_id', 'tvdb_id', 'mal_id', 'anilist_id'}) do
+        local value = identity[field]
+        if value and value ~= '' then parts[#parts + 1] = field .. '=' .. value end
+    end
+    if #parts == 0 then return nil end
+    parts[#parts + 1] = 's=' .. identity.season
+    parts[#parts + 1] = 'e=' .. identity.episode
+    parts[#parts + 1] = 'tv=' .. (identity.is_tv and '1' or '0')
+    return table.concat(parts, '&')
+end
+
+local function cache_weak_key(identity)
+    if identity.title == '' then return nil end
+    return table.concat({identity.title, 'y=' .. identity.year, 's=' .. identity.season,
+        'e=' .. identity.episode, 'tv=' .. (identity.is_tv and '1' or '0')}, '&')
+end
+
+-- FNV-style 32-bit hash; enough to derive a stable, filesystem-safe name.
+local function cache_hash(text)
+    local hash = 5381
+    for index = 1, #text do
+        hash = (hash * 33 + text:byte(index)) % 4294967296
+    end
+    return string.format('%08x', hash)
+end
+
+-- nil = unknown (no directory listing support), true/false = probed result
+local function cache_dir_exists(dir)
+    if not utils.readdir then return nil end
+    return utils.readdir(dir) ~= nil
+end
+
+local function cache_make_dir(dir)
+    local exists = cache_dir_exists(dir)
+    if exists == true then return true end
+    if segment_cache.dir_attempted == dir then return exists == nil end
+    segment_cache.dir_attempted = dir
+    local command
+    if package.config:sub(1, 1) == '\\' then
+        command = 'mkdir "' .. dir .. '" >NUL 2>NUL'
+    else
+        command = 'mkdir -p ' .. string.format('%q', dir) .. ' >/dev/null 2>&1'
+    end
+    os.execute(command)
+    return cache_dir_exists(dir) ~= false
+end
+
+local function cache_read_json(path)
+    local handle = io.open(path, 'r')
+    if not handle then return nil end
+    local data = handle:read('*a')
+    handle:close()
+    if not data or data == '' then return nil end
+    local ok, parsed = pcall(utils.parse_json, data)
+    if not ok or type(parsed) ~= 'table' then return nil end
+    return parsed
+end
+
+local function cache_write_json(path, payload)
+    local ok, data = pcall(utils.format_json, payload)
+    if not ok or type(data) ~= 'string' then return nil, 'could not encode JSON' end
+    local temporary = path .. '.tmp'
+    local handle = io.open(temporary, 'w')
+    if not handle then return nil, 'could not open ' .. temporary end
+    local written = handle:write(data)
+    handle:close()
+    if not written then os.remove(temporary) return nil, 'could not write ' .. temporary end
+    os.remove(path)
+    local renamed, err = os.rename(temporary, path)
+    if not renamed then os.remove(temporary) return nil, err or 'rename failed' end
+    return true
+end
+
+local function cache_copy_segments(segments)
+    local copy = {}
+    for _, segment in ipairs(type(segments) == 'table' and segments or {}) do
+        if type(segment) == 'table' and type(segment.type) == 'string'
+            and finite_number(segment.start_sec) and finite_number(segment.end_sec) then
+            copy[#copy + 1] = {
+                type      = segment.type,
+                label     = segment.label,
+                start_sec = segment.start_sec,
+                end_sec   = segment.end_sec,
+                provider  = segment.provider,
+                skipped   = false,
+            }
+        end
+    end
+    return copy
+end
+
+local function cache_clean_media_info(info)
+    local clean = {}
+    for _, field in ipairs(CACHE_MEDIA_FIELDS) do
+        local value = info and info[field]
+        local kind = type(value)
+        if kind == 'string' or kind == 'number' or kind == 'boolean' then clean[field] = value end
+    end
+    local anime = info and info.anime
+    if type(anime) == 'table' then
+        local clean_anime = {}
+        for _, field in ipairs({'mal_id', 'episode', 'title', 'source'}) do
+            local value = anime[field]
+            if type(value) == 'string' or type(value) == 'number' then clean_anime[field] = value end
+        end
+        if cache_int_text(clean_anime.mal_id) ~= '' then clean.anime = clean_anime end
+    end
+    return clean
+end
+
+local function cache_hydrate(stored)
+    local results = {}
+    for _, result in ipairs(type(stored.providers) == 'table' and stored.providers or {}) do
+        if type(result) == 'table' and type(result.name) == 'string' then
+            results[#results + 1] = {
+                name     = result.name,
+                ok       = result.ok == true,
+                segs     = cache_copy_segments(result.segs),
+                err      = type(result.err) == 'string' and result.err or nil,
+                duration = finite_number(result.duration) and result.duration or nil,
+            }
+        end
+    end
+    return {
+        media_info       = type(stored.media_info) == 'table' and stored.media_info or {},
+        results          = results,
+        duration         = finite_number(stored.duration) and stored.duration or 0,
+        saved_at         = tonumber(stored.saved_at) or 0,
+        general_resolved = stored.general_resolved ~= false,
+        strong_key       = type(stored.strong_key) == 'string' and stored.strong_key or nil,
+        weak_key         = type(stored.weak_key) == 'string' and stored.weak_key or nil,
+        fresh            = false,
+    }
+end
+
+function segment_cache.directory()
+    if segment_cache.dir then return segment_cache.dir end
+    local configured = type(user_opts.cache_dir) == 'string' and user_opts.cache_dir or ''
+    if configured == '' then configured = '~~/cache/jumpskip' end
+    local resolved = configured
+    if configured:match('^~~') or configured:match('^%$') then
+        local ok, expanded = pcall(utils.get_user_path, configured)
+        if ok and type(expanded) == 'string' and expanded ~= '' then resolved = expanded end
+    end
+    segment_cache.dir = resolved
+    return resolved
+end
+
+function segment_cache.load_index()
+    if segment_cache.loaded and segment_cache.index then return segment_cache.index end
+    segment_cache.loaded = true
+    local index = {by_strong = {}, by_weak = {}, files = {}}
+    segment_cache.index = index
+    if not user_opts.cache_enabled then return index end
+    local dir = segment_cache.directory()
+    if not utils.readdir then
+        log_debug('Offline cache: directory listing unavailable, using deterministic filenames')
+        return index
+    end
+    local entries = utils.readdir(dir)
+    if not entries then
+        log_debug('Offline cache: %s does not exist yet', dir)
+        return index
+    end
+    for _, name in ipairs(entries) do
+        if name:match(SEGMENT_CACHE_PATTERN) then
+            local path = utils.join_path(dir, name)
+            local stored = cache_read_json(path)
+            if stored and stored.version ~= SEGMENT_CACHE_VERSION then
+                os.remove(path) -- obsolete format
+            elseif stored then
+                local entry = cache_hydrate(stored)
+                entry.path = path
+                index.files[path] = entry
+                if entry.strong_key then index.by_strong[entry.strong_key] = entry end
+                if entry.weak_key then
+                    local other = index.by_weak[entry.weak_key]
+                    if not other or (entry.saved_at or 0) > (other.saved_at or 0) then
+                        index.by_weak[entry.weak_key] = entry
+                    end
+                end
+                log_debug('Offline cache: loaded %s (strong=%s, weak=%s)', name,
+                    tostring(entry.strong_key), tostring(entry.weak_key))
+            end
+        end
+    end
+    log_debug('Offline cache: indexed %d entr%s from %s', #entries,
+        #entries == 1 and 'y' or 'ies', dir)
+    segment_cache.prune()
+    return index
+end
+
+function segment_cache.prune()
+    local index = segment_cache.index
+    if not index then return end
+    local max_age = tonumber(user_opts.cache_max_age_days) or 0
+    local max_entries = tonumber(user_opts.cache_max_entries) or 0
+    local now = os.time()
+    local entries = {}
+    for _, entry in pairs(index.files) do entries[#entries + 1] = entry end
+    table.sort(entries, function(a, b) return (a.saved_at or 0) < (b.saved_at or 0) end)
+    local excess = max_entries > 0 and (#entries - max_entries) or 0
+    local removed = 0
+    for position, entry in ipairs(entries) do
+        local too_old = max_age > 0 and (now - (entry.saved_at or 0)) > max_age * 86400
+        if too_old or position <= excess then
+            os.remove(entry.path)
+            index.files[entry.path] = nil
+            if entry.strong_key and index.by_strong[entry.strong_key] == entry then
+                index.by_strong[entry.strong_key] = nil
+            end
+            if entry.weak_key and index.by_weak[entry.weak_key] == entry then
+                index.by_weak[entry.weak_key] = nil
+            end
+            removed = removed + 1
+        end
+    end
+    if removed > 0 then log_debug('Offline cache: pruned %d entr%s', removed, removed == 1 and 'y' or 'ies') end
+end
+
+function segment_cache.lookup(info, duration)
+    if not user_opts.cache_enabled then return nil end
+    local identity = cache_identity(info)
+    local strong = cache_strong_key(identity)
+    local weak = cache_weak_key(identity)
+    if not strong and not weak then
+        segment_cache.stats.misses = segment_cache.stats.misses + 1
+        log_debug('Offline cache: no stable identity for %s', tostring(info and info.title))
+        return nil
+    end
+    log_debug('Offline cache: lookup strong=%s weak=%s', tostring(strong), tostring(weak))
+    local index = segment_cache.load_index()
+    local entry = strong and index.by_strong[strong]
+    if not entry and weak then entry = index.by_weak[weak] end
+    if not entry and not utils.readdir then
+        local path = utils.join_path(segment_cache.directory(),
+            SEGMENT_CACHE_PREFIX .. cache_hash(strong or weak) .. '.json')
+        local stored = cache_read_json(path)
+        if stored and stored.version == SEGMENT_CACHE_VERSION then
+            entry = cache_hydrate(stored)
+            entry.path = path
+        end
+    end
+    if not entry then
+        segment_cache.stats.misses = segment_cache.stats.misses + 1
+        log_debug('Offline cache: miss for %s', tostring(info and (info.title or info.imdb_id)))
+        return nil
+    end
+
+    local has_segments = false
+    local aniskip_only = true
+    for _, result in ipairs(entry.results) do
+        if result.name ~= 'aniskip' then aniskip_only = false end
+        if result.ok and #result.segs > 0 then has_segments = true end
+    end
+    local ttl_days = tonumber(user_opts.cache_ttl_days) or 0
+    local ttl = has_segments and ttl_days or (tonumber(user_opts.cache_empty_ttl_days) or 0)
+    local age = math.max(0, os.time() - (entry.saved_at or 0))
+    local fresh = ttl <= 0 or age <= ttl * 86400
+    local tolerance = aniskip_only and 0 or (tonumber(user_opts.cache_duration_tolerance) or 0)
+    local duration_matches = true
+    if finite_number(duration) and duration > 0 and finite_number(entry.duration) and entry.duration > 0 then
+        duration_matches = math.abs(duration - entry.duration) <= tolerance
+    end
+    entry.age = age
+    entry.fresh = fresh and duration_matches
+    if not fresh then
+        segment_cache.stats.stale = segment_cache.stats.stale + 1
+        log_debug('Offline cache: %s is stale (%.1f days old)', tostring(info and info.title), age / 86400)
+    elseif not duration_matches then
+        segment_cache.stats.stale = segment_cache.stats.stale + 1
+        log_debug('Offline cache: duration differs (%.1fs vs %.1fs); using as fallback only',
+            entry.duration or 0, duration)
+    else
+        segment_cache.stats.hits = segment_cache.stats.hits + 1
+        log_debug('Offline cache: hit for %s (%.1f days old)', tostring(info and info.title), age / 86400)
+    end
+    return entry
+end
+
+function segment_cache.store(info, results, duration)
+    if not user_opts.cache_enabled or user_opts.cache_offline_only then return false end
+    if type(info) ~= 'table' or type(results) ~= 'table' or #results == 0 then return false end
+    local identity = cache_identity(info)
+    local strong = cache_strong_key(identity)
+    local weak = cache_weak_key(identity)
+    if not strong and not weak then
+        log_debug('Offline cache: no stable media identity, not storing')
+        return false
+    end
+    local providers = {}
+    for _, result in ipairs(results) do
+        if type(result) == 'table' and type(result.name) == 'string' then
+            providers[#providers + 1] = {
+                name     = result.name,
+                ok       = result.ok == true,
+                duration = finite_number(result.duration) and result.duration or nil,
+                err      = type(result.err) == 'string' and result.err or nil,
+                segs     = cache_copy_segments(result.segs),
+            }
+        end
+    end
+    if #providers == 0 then return false end
+    local dir = segment_cache.directory()
+    if cache_dir_exists(dir) ~= true and not cache_make_dir(dir) then
+        log_warn('Offline cache: cannot create directory %s', dir)
+        return false
+    end
+    local payload = {
+        version          = SEGMENT_CACHE_VERSION,
+        saved_at         = os.time(),
+        duration         = finite_number(duration) and duration or 0,
+        general_resolved = info.anime ~= nil or info.imdb_id ~= nil
+            or info.tmdb_id ~= nil or info.tvdb_id ~= nil,
+        strong_key       = strong,
+        weak_key         = weak,
+        media_info       = cache_clean_media_info(info),
+        providers        = providers,
+    }
+    local path = utils.join_path(dir, SEGMENT_CACHE_PREFIX .. cache_hash(strong or weak) .. '.json')
+    local ok, err = cache_write_json(path, payload)
+    if not ok then
+        log_warn('Offline cache: could not save %s (%s)', path, tostring(err))
+        return false
+    end
+    segment_cache.stats.writes = segment_cache.stats.writes + 1
+    local index = segment_cache.load_index()
+    local previous = (weak and index.by_weak[weak]) or (strong and index.by_strong[strong])
+    if previous and previous.path ~= path then
+        os.remove(previous.path)
+        index.files[previous.path] = nil
+    end
+    local entry = cache_hydrate(payload)
+    entry.path, entry.fresh = path, true
+    index.files[path] = entry
+    if strong then index.by_strong[strong] = entry end
+    if weak then index.by_weak[weak] = entry end
+    log_debug('Offline cache: stored %d provider result(s) for %s', #providers,
+        tostring(info.title or info.imdb_id or '?'))
+    return true
+end
+
+function segment_cache.clear()
+    local dir = segment_cache.directory()
+    local removed = 0
+    local entries = utils.readdir and utils.readdir(dir)
+    for _, name in ipairs(entries or {}) do
+        if name:match('^jumpskip%-cache%-') or name:match('%.tmp$') then
+            if os.remove(utils.join_path(dir, name)) then removed = removed + 1 end
+        end
+    end
+    segment_cache.index  = {by_strong = {}, by_weak = {}, files = {}}
+    segment_cache.loaded = true
+    segment_cache.stats  = {hits = 0, stale = 0, misses = 0, writes = 0}
+    return removed
+end
+
+local function cache_stats_text()
+    local stats = segment_cache.stats
+    local count = 0
+    for _ in pairs(segment_cache.index and segment_cache.index.files or {}) do count = count + 1 end
+    return string.format('%d cached item(s) in %s; this session: %d hit(s), %d stale/mismatch, %d miss(es), %d write(s)',
+        count, segment_cache.directory(), stats.hits, stats.stale, stats.misses, stats.writes)
 end
 
 local function cancel_requests(context)
@@ -3339,7 +3775,20 @@ local function query_segments_pipeline(job, allow_cached)
     local key = path_key and (path_key .. '\0' .. signature)
     local cached = allow_cached and user_opts.playlist_prefetch and key and playlist_prefetch.cache[key]
     if cached and (cached.signature ~= signature or not cached.id_found) then cached = nil end
-    local media_info = copy_table(cached and cached.media_info or source)
+
+    -- Offline first: answer from the persistent cache before touching any API.
+    local offline = user_opts.cache_offline_only == true
+    local disk_entry = user_opts.cache_enabled and segment_cache.lookup(source, context.duration) or nil
+    if disk_entry and disk_entry.fresh and allow_cached and not cached then
+        cached = disk_entry
+    end
+
+    local media_info = copy_table(source)
+    if cached and type(cached.media_info) == 'table' then
+        for field, value in pairs(cached.media_info) do media_info[field] = value end
+    end
+    local fallback = (disk_entry and disk_entry ~= cached) and disk_entry or nil
+
     local function is_current()
         return not context.cancelled and state.file_id == current_file_id and state.query_id == current_query_id
     end
@@ -3351,10 +3800,14 @@ local function query_segments_pipeline(job, allow_cached)
     local providers = get_provider_priority(media_info)
     local separate_anime_priority = user_opts.provider_priority_anime:match('%S') ~= nil
 
+    local network_success = 0
     local finished, id_resolved = false, false
     local function finish(results)
         if finished or not is_current() then return end
         finished = true
+        if network_success > 0 and not offline then
+            segment_cache.store(media_info, results, context.duration)
+        end
         if user_opts.playlist_prefetch and key then
             playlist_prefetch.cache[key] = {path_key=path_key, signature=signature, media_info=copy_table(media_info),
                 results=copy_table(results), duration=context.duration,
@@ -3392,8 +3845,10 @@ local function query_segments_pipeline(job, allow_cached)
         if not is_current() then return end
         id_resolved = id_found
         if separate_anime_priority and not context.anime_resolution then
-            if cached and media_info.anime then
+            if media_info.anime then
                 context.anime_resolution = {ok=true, identity=media_info.anime}
+            elseif offline then
+                context.anime_resolution = {ok=false, err='offline mode'}
             else
                 Anime.resolve(media_info, context, function(ok, identity, err)
                     if not is_current() then return end
@@ -3411,38 +3866,73 @@ local function query_segments_pipeline(job, allow_cached)
         end
         if #providers == 0 then finish({}); return end
         log_request(context, 'info', 'Querying segment timestamps from %d provider(s) [%s]: %s...', #providers, media_type, table.concat(providers, ' -> '))
+        local function by_name(entry)
+            local map = {}
+            for _, result in ipairs(entry and entry.results or {}) do
+                if type(result) == 'table' and type(result.name) == 'string' then map[result.name] = result end
+            end
+            return map
+        end
+        local preferred = by_name(cached)
+        local fallback_map = by_name(fallback)
         local results, pending = {}, #providers
+        local function complete(idx, name, ok, segs, err, response_duration)
+            if not is_current() or results[idx] then return end
+            results[idx] = {name=name, ok=ok, segs=ok and segs and filter_provider_segments(segs, context) or {},
+                err=err, duration=response_duration}
+            pending = pending - 1
+            if pending == 0 then finish(results) end
+        end
         for idx, name in ipairs(providers) do
             if not is_current() then return end
-            local result = cached and cached.results[idx]
-            if result and result.name ~= name then result = nil end
-            local cached_duration = result and (result.duration or cached.duration)
-            local response_duration = context.duration
-            local function completed(ok, segs, err)
-                if not is_current() or results[idx] then return end
-                if not ok and result and result.ok and (name ~= 'aniskip' or cached_duration == context.duration) then
-                    log_warn('%s refresh failed; using cached segments: %s', name, tostring(err))
-                    ok, segs, err = true, copy_table(result.segs), nil
-                    response_duration = cached_duration
+            local function usable(entry)
+                if not (entry and entry.ok == true) then return false end
+                -- AniSkip timings depend on the exact file length.
+                if name == 'aniskip' and finite_number(entry.duration) and finite_number(context.duration)
+                    and entry.duration > 0 and context.duration > 0 and entry.duration ~= context.duration then
+                    return false
                 end
-                results[idx] = {name=name, ok=ok, segs=ok and segs and filter_provider_segments(segs, context) or {},
-                    err=err, duration=response_duration}
-                pending = pending - 1
-                if pending == 0 then finish(results) end
+                return true
+            end
+            local pref = usable(preferred[name]) and preferred[name] or nil
+            local stored = pref or fallback_map[name]
+            local function completed(ok, segs, err)
+                if not is_current() then return end
+                local from_cache = false
+                if not ok and usable(stored) and not pref then
+                    log_warn('%s request failed; using segments from offline cache: %s', name, tostring(err))
+                    ok, segs, err = true, copy_table(stored.segs), nil
+                    from_cache = true
+                end
+                if ok and not from_cache then network_success = network_success + 1 end
+                complete(idx, name, ok, segs, err,
+                    from_cache and (stored.duration or context.duration) or context.duration)
             end
             local query = provider_fns[name]
-            local duration_matches = result and (name == 'introdb' or cached_duration == context.duration)
-            if result and result.ok and duration_matches then
-                response_duration = cached_duration
-                completed(true, copy_table(result.segs), nil)
-            elseif query and (id_found or name == 'aniskip') then query(media_info, current_file_id, completed, context)
-            elseif query then completed(false, nil, 'General media identification failed')
-            else completed(false, nil, 'Unknown provider: ' .. name) end
+            if pref and usable(pref) then
+                complete(idx, name, true, copy_table(pref.segs), nil, pref.duration or context.duration)
+            elseif offline then
+                if usable(stored) then
+                    complete(idx, name, true, copy_table(stored.segs), nil, stored.duration or context.duration)
+                else
+                    complete(idx, name, false, nil, 'offline mode: no cached data')
+                end
+            elseif query and (id_found or name == 'aniskip') then
+                query(media_info, current_file_id, completed, context)
+            elseif query then
+                completed(false, nil, 'General media identification failed')
+            else
+                completed(false, nil, 'Unknown provider: ' .. name)
+            end
         end
     end
     if cached then
-        log_info("Using prefetched metadata for '%s'", media_info.title or '?')
+        log_info("Using %s segments for '%s'", cached == disk_entry and 'offline-cached' or 'prefetched',
+            media_info.title or '?')
         resolved(cached.general_resolved ~= false)
+    elseif offline then
+        log_info("Offline mode: no cached segments for '%s'; using chapters only", media_info.title or '?')
+        finish({})
     else
         if not separate_anime_priority and #providers == 1 and providers[1] == 'aniskip' then resolved(false)
         else resolve_title_to_imdb(media_info, current_file_id, resolved, context) end
@@ -4127,7 +4617,18 @@ end)
 mp.register_script_message("reload-config", function()
     runtime_overrides.enabled, runtime_overrides.providers = nil, {}
     load_configuration()
+    segment_cache.dir, segment_cache.loaded, segment_cache.index = nil, false, nil
     if state.path then refresh_current_segments() end
+end)
+mp.register_script_message("jumpskip-cache-stats", function()
+    local message = cache_stats_text()
+    log_info("Offline cache: %s", message)
+    mp.osd_message("Offline cache: " .. message, 4)
+end)
+mp.register_script_message("jumpskip-cache-clear", function()
+    local removed = segment_cache.clear()
+    log_info("Offline cache cleared: %d file(s) removed from %s", removed, segment_cache.directory())
+    mp.osd_message(string.format("Offline cache cleared (%d file(s))", removed), 3)
 end)
 
 mp.register_script_message('jumpskip-anime-override', function(mal, episode)

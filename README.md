@@ -69,6 +69,10 @@ All colors are changeable in **`modernz.conf`** or **`uosc.conf`**
   - Reads embedded file metadata tags and parses filenames and folder paths for IMDb IDs.
 - **Playlist Prefetching**:
   - Resolves titles and fetches segments for the whole playlist after the current file is ready.
+- **Offline Cache**:
+  - Stores provider results on disk (`~~/cache/jumpskip` by default) and answers from the local cache first.
+  - Works without an internet connection: fresh entries need no request at all, stale entries are used as a fallback when a provider fails.
+  - Configurable TTL, size/age limits and a strict `cache_offline_only` mode.
   - **Fully Configurable**:
   - Fine-tune timing offsets, segment toggles, provider priorities, timeouts, colors, and button positions via `script-opts/jumpskip.conf`.
 ---
@@ -110,6 +114,48 @@ All colors are changeable in **`modernz.conf`** or **`uosc.conf`**
  - For Standard System mpv:
    - **Windows**: `%APPDATA%\mpv\scripts\jumpskip.lua`
     - **Linux / macOS**: `~/.config/mpv/scripts/jumpskip.lua`
+
+---
+
+## Offline cache
+
+JumpSkip keeps provider results on disk, one small JSON file per episode or
+movie. Lookup order is always:
+
+1. session prefetch cache (in memory, if `playlist_prefetch=yes`)
+2. offline cache on disk, if the entry is fresh
+3. the configured providers
+
+A fresh entry is used without any network request, so replays work offline and
+instantly. An expired entry is still used when the provider request fails (no
+connection, API down, timeout), and AniSkip entries are only reused for the
+exact same file duration.
+
+```ini
+# Enable the persistent cache
+cache_enabled=yes
+# Empty = ~~/cache/jumpskip
+cache_dir=
+# Days a stored entry stays fresh (0 = never expires)
+cache_ttl_days=30
+# Shorter lifetime for "no segments found" entries
+cache_empty_ttl_days=3
+# Remove entries older than this (0 = keep forever)
+cache_max_age_days=180
+# Keep at most this many entries (oldest are removed first)
+cache_max_entries=2000
+# Duration difference in seconds that still counts as the same file
+cache_duration_tolerance=5
+# Never contact providers, use cache + chapters only
+cache_offline_only=no
+```
+
+Entries are keyed by IMDb/TMDb/TVDB/MAL ID plus season/episode when available
+and fall back to title, year and episode, so the cache still hits when the
+filename has no IDs. The providers can be triggered manually with
+`script-message reload-segments`; `script-message jumpskip-cache-stats` prints
+the cache location and hit/miss counters, `script-message jumpskip-cache-clear`
+deletes all cached files.
 
 ---
 
