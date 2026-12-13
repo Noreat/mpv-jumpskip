@@ -81,6 +81,8 @@ local function reset_mock(run_dir, network)
         set_native = {},
         commands = {},
         requests = {},
+        timers = {},
+        playlist = {},
     }
 
     local function join(a, b)
@@ -113,7 +115,7 @@ local function reset_mock(run_dir, network)
         get_property_native = function(name)
             if name == 'metadata' then return {imdb_id = 'tt1234567'} end
             if name == 'chapter-list' then return {} end
-            if name == 'playlist' then return {} end
+            if name == 'playlist' then return mock.playlist end
             return mock.properties and mock.properties[name] or nil
         end,
         set_property_native = function(name, value)
@@ -123,7 +125,11 @@ local function reset_mock(run_dir, network)
         observe_property = function() end,
         register_event = function(name, callback) mock.events[name] = callback end,
         register_script_message = function(name, callback) mock.messages[name] = callback end,
-        add_timeout = function() return {kill = function() end} end,
+        add_timeout = function(_, callback)
+            local entry = {callback = callback, alive = true}
+            mock.timers[#mock.timers + 1] = entry
+            return {kill = function() entry.alive = false end}
+        end,
         add_periodic_timer = function() return {kill = function() end} end,
         add_key_binding = function() return {kill = function() end} end,
         add_forced_key_binding = function() return {kill = function() end} end,
@@ -155,6 +161,21 @@ local function reset_mock(run_dir, network)
             return #mock.requests
         end,
     }
+
+    function mock.run_timers()
+        local steps = 0
+        while steps < 1000 do
+            local entry
+            for index, candidate in ipairs(mock.timers) do
+                if candidate.alive then entry = candidate table.remove(mock.timers, index) break end
+            end
+            if not entry then return end
+            steps = steps + 1
+            entry.alive = false
+            entry.callback()
+        end
+        fail('timer loop did not settle')
+    end
 
     local utils = {
         format_json = function(value) return cjson.encode(value) end,
@@ -411,12 +432,48 @@ local function scenario_weak_key_lookup()
 end
 
 -- ---------------------------------------------------------------------------
+-- Scenario 6: Shift+a / menu entry caches every playlist file.
+-- ---------------------------------------------------------------------------
+local function scenario_playlist_download()
+    local run_dir = prepare('playlist download', {offline = false})
+    reset_mock(run_dir, function(url)
+        if url:match('api%.introdb%.app') then
+            return {status = 0, stdout = '200', body = provider_response()}
+        end
+        return {status = 0, stdout = '404', body = ''}
+    end)
+    mock.playlist = {
+        {filename = PATH, duration = DURATION, title = 'Test Show S01E02'},
+        {filename = '/videos/Test.Show.S01E03.tt1234568.mkv', duration = DURATION, title = 'Test Show S01E03'},
+        {filename = '/videos/Test.Show.S01E04.tt1234569.mkv', duration = DURATION, title = 'Test Show S01E04'},
+    }
+    run_script(run_dir)
+    mock.events['file-loaded']()
+    assert_true(segments() and #segments() == 2, 'current file was not cached')
+
+    local before = #list_files(run_dir .. '/cache')
+    assert_true(before == 1, 'expected one cache file before download, found ' .. before)
+
+    assert_true(mock.messages['jumpskip-cache-prefetch'], 'cache prefetch message registered')
+    mock.messages['jumpskip-cache-prefetch']()
+    mock.run_timers()
+
+    local files = list_files(run_dir .. '/cache')
+    assert_true(#files == 3, 'expected 3 cache files after playlist download, found ' .. #files)
+    local current = segments()
+    assert_true(current and #current == 2 and current[1].start == 10,
+        'playback segments changed during download')
+    log('   playlist download stored %d additional entr%s', #files - before, #files - before == 1 and 'y' or 'ies')
+end
+
+-- ---------------------------------------------------------------------------
 local scenarios = {
     scenario_store_then_offline,
     scenario_offline_without_cache,
     scenario_stale_fallback,
     scenario_fresh_cache_skips_network,
     scenario_weak_key_lookup,
+    scenario_playlist_download,
 }
 
 for _, scenario in ipairs(scenarios) do

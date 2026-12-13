@@ -38,6 +38,7 @@ local user_opts = {
     cache_max_entries        = 2000,
     cache_duration_tolerance = 5,
     cache_offline_only       = false,
+    cache_prefetch_keybind   = "Shift+a",
     auto_skip            = false,    auto_skip_countdown  = 0,
     autoskip_types       = "",
     skip_button_timeout  = 0,
@@ -152,6 +153,7 @@ end
 
 local current_bound_key = nil
 local current_submission_bound_key = nil
+local offline_prefetch
 local perform_skip
 local toggle_submission_overlay
 local render_submission_overlay
@@ -163,10 +165,13 @@ local check_playback_position
 local function update_runtime_keybinds()
     mp.remove_key_binding("jumpskip_toggle")
     mp.remove_key_binding("jumpskip_cycle_provider")
+    mp.remove_key_binding("cache-prefetch")
     mp.add_key_binding(user_opts.toggle_keybind ~= "" and user_opts.toggle_keybind or nil,
         "jumpskip_toggle", function() toggle_enabled() end)
     mp.add_key_binding(user_opts.provider_keybind ~= "" and user_opts.provider_keybind or nil,
         "jumpskip_cycle_provider", function() cycle_provider() end)
+    mp.add_key_binding(user_opts.cache_prefetch_keybind ~= "" and user_opts.cache_prefetch_keybind or nil,
+        "cache-prefetch", function() offline_prefetch.start() end)
 end
 
 local function update_keybind()
@@ -3805,9 +3810,11 @@ local function query_segments_pipeline(job, allow_cached)
     local function finish(results)
         if finished or not is_current() then return end
         finished = true
+        local stored_ok = false
         if network_success > 0 and not offline then
-            segment_cache.store(media_info, results, context.duration)
+            stored_ok = segment_cache.store(media_info, results, context.duration) == true
         end
+        if job then job.saved = stored_ok end
         if user_opts.playlist_prefetch and key then
             playlist_prefetch.cache[key] = {path_key=path_key, signature=signature, media_info=copy_table(media_info),
                 results=copy_table(results), duration=context.duration,
@@ -3815,7 +3822,8 @@ local function query_segments_pipeline(job, allow_cached)
         end
         if job then
             playlist_prefetch.active = nil
-            playlist_prefetch.schedule()
+            if job.on_done then job.on_done(results) end
+            if not job.no_reschedule then playlist_prefetch.schedule() end
             return
         end
         local final_segs = {}
@@ -4329,6 +4337,7 @@ local function reset_state(force_markers)
 end
 
 local function refresh_current_segments()
+    offline_prefetch.stop(true)
     playlist_prefetch.cache = {}
     local path, filename = state.path, state.filename
     local duration, media_info = state.duration, state.media_info
@@ -4517,6 +4526,181 @@ local function is_directory_allowed(path, context)
     return false, "folder not in filter_directories inclusions"
 end
 
+-- ==========================================================================
+-- "Alle Intros laden": fill the offline cache for the whole playlist
+-- ==========================================================================
+offline_prefetch = {
+    running  = false,
+    context  = nil,
+    queue    = {},
+    position = 0,
+    total    = 0,
+    cached   = 0,
+    stored   = 0,
+    empty    = 0,
+    timer    = nil,
+    file_id  = nil,
+}
+
+local function offline_prefetch_osd(message, duration)
+    if user_opts.show_osd_message then
+        mp.osd_message(message, duration or user_opts.osd_message_duration)
+    end
+end
+
+function offline_prefetch.stop(silent)
+    if offline_prefetch.timer then
+        offline_prefetch.timer:kill()
+        offline_prefetch.timer = nil
+    end
+    if offline_prefetch.context then cancel_requests(offline_prefetch.context) end
+    local was_running = offline_prefetch.running
+    offline_prefetch.running  = false
+    offline_prefetch.context  = nil
+    offline_prefetch.queue    = {}
+    offline_prefetch.position = 0
+    offline_prefetch.file_id  = nil
+    if was_running and not silent then
+        log_info('Offline cache: playlist download cancelled')
+        offline_prefetch_osd('Alle Intros laden: abgebrochen', 3)
+    end
+end
+
+local function offline_prefetch_finish()
+    local message = string.format(
+        'Alle Intros laden: fertig - %d gespeichert, %d bereits im Cache, %d ohne Ergebnis',
+        offline_prefetch.stored, offline_prefetch.cached, offline_prefetch.empty)
+    offline_prefetch.running  = false
+    offline_prefetch.context  = nil
+    offline_prefetch.queue    = {}
+    offline_prefetch.timer    = nil
+    offline_prefetch.file_id  = nil
+    log_info('Offline cache: %s', message)
+    offline_prefetch_osd(message, 6)
+end
+
+function offline_prefetch.next()
+    if not offline_prefetch.running then return end
+    local context = offline_prefetch.context
+    if not context or context.cancelled or offline_prefetch.file_id ~= state.file_id then
+        offline_prefetch.stop()
+        return
+    end
+    local job = table.remove(offline_prefetch.queue, 1)
+    if not job then
+        offline_prefetch_finish()
+        return
+    end
+    offline_prefetch.position = offline_prefetch.position + 1
+    context.duration         = job.duration or 0
+    context.anime_resolution = nil
+    context.requests         = {}
+    local label = job.title
+    if not label or label == '' then
+        label = tostring(job.path or ''):match('([^/\\]+)$') or tostring(job.path or '?')
+    end
+    offline_prefetch_osd(string.format('Alle Intros laden: %d/%d - %s',
+        offline_prefetch.position, offline_prefetch.total, label), 2)
+    playlist_prefetch.active = context
+    local function done(results)
+        if not offline_prefetch.running then return end
+        local found = false
+        for _, result in ipairs(results or {}) do
+            if result.ok and #result.segs > 0 then found = true break end
+        end
+        if job.saved then
+            offline_prefetch.stored = offline_prefetch.stored + 1
+        elseif found then
+            offline_prefetch.cached = offline_prefetch.cached + 1
+        else
+            offline_prefetch.empty = offline_prefetch.empty + 1
+        end
+        offline_prefetch.timer = mp.add_timeout(0.01, function()
+            offline_prefetch.timer = nil
+            offline_prefetch.next()
+        end)
+    end
+    query_segments_pipeline({
+        path_key      = job.path_key,
+        media_info    = job.media_info,
+        context       = context,
+        no_reschedule = true,
+        on_done       = done,
+    })
+end
+
+function offline_prefetch.start()
+    if offline_prefetch.running then
+        log_info('Offline cache: playlist download already running')
+        offline_prefetch_osd('Alle Intros laden laeuft bereits', 2)
+        return
+    end
+    if not user_opts.enabled then
+        offline_prefetch_osd('JumpSkip ist deaktiviert', 2)
+        return
+    end
+    if not user_opts.cache_enabled then
+        log_warn('Offline cache is disabled (cache_enabled=no)')
+        offline_prefetch_osd('Offline-Cache ist deaktiviert (cache_enabled=no)', 3)
+        return
+    end
+    if user_opts.cache_offline_only then
+        offline_prefetch_osd('Offline-Modus aktiv (cache_offline_only=yes) - kein Download', 3)
+        return
+    end
+    local entries = mp.get_property_native('playlist') or {}
+    if #entries == 0 then
+        offline_prefetch_osd('Keine Playlist geladen', 2)
+        return
+    end
+    playlist_prefetch.stop()
+    local context = {quiet = true}
+    local queue, cached, skipped = {}, 0, 0
+    local anime_priority = user_opts.provider_priority_anime:match('%S') ~= nil
+    for _, entry in ipairs(entries) do
+        local path = entry.filename
+        if path and path ~= '' and is_directory_allowed(path, context) then
+            local info = TitleParser.extract_media_metadata(path, path, entry.title or '', {})
+            local duration = tonumber(entry.duration) or 0
+            if #get_provider_priority(info) == 0 and not anime_priority then
+                skipped = skipped + 1
+            else
+                local existing = segment_cache.lookup(info, duration)
+                if existing and existing.fresh then
+                    cached = cached + 1
+                else
+                    queue[#queue + 1] = {
+                        path      = path,
+                        path_key  = playlist_prefetch.key(path),
+                        media_info = info,
+                        duration  = duration,
+                        title     = entry.title,
+                    }
+                end
+            end
+        end
+    end
+    if #queue == 0 then
+        local message = string.format('Alle Intros laden: nichts zu tun (%d bereits im Cache)', cached)
+        log_info('Offline cache: %s', message)
+        offline_prefetch_osd(message, 4)
+        return
+    end
+    offline_prefetch.running  = true
+    offline_prefetch.context  = context
+    offline_prefetch.queue    = queue
+    offline_prefetch.position = 0
+    offline_prefetch.total    = #queue
+    offline_prefetch.cached   = cached
+    offline_prefetch.stored   = 0
+    offline_prefetch.empty    = 0
+    offline_prefetch.file_id  = state.file_id
+    log_info('Offline cache: downloading segments for %d playlist entr%s (%d already cached, %d without providers)',
+        #queue, #queue == 1 and 'y' or 'ies', cached, skipped)
+    offline_prefetch_osd(string.format('Alle Intros laden: 0/%d', #queue), 2)
+    offline_prefetch.next()
+end
+
 function playlist_prefetch.schedule()
     if not user_opts.enabled or not user_opts.playlist_prefetch or not state.prefetch_ready
         or state.query_in_progress or playlist_prefetch.active or playlist_prefetch.timer then return end
@@ -4570,11 +4754,13 @@ function playlist_prefetch.schedule()
 end
 
 local function on_playlist_changed()
+    offline_prefetch.stop(true)
     playlist_prefetch.stop(true)
     playlist_prefetch.schedule()
 end
 
 local function on_file_loaded()
+    offline_prefetch.stop(true)
     load_configuration(true)
     reset_state()
     state.path     = mp.get_property("path")
@@ -4595,6 +4781,7 @@ local function on_file_loaded()
 end
 
 local function on_end_file()
+    offline_prefetch.stop(true)
     reset_state()
 end
 
@@ -4629,6 +4816,12 @@ mp.register_script_message("jumpskip-cache-clear", function()
     local removed = segment_cache.clear()
     log_info("Offline cache cleared: %d file(s) removed from %s", removed, segment_cache.directory())
     mp.osd_message(string.format("Offline cache cleared (%d file(s))", removed), 3)
+end)
+mp.register_script_message("jumpskip-cache-prefetch", function()
+    offline_prefetch.start()
+end)
+mp.register_script_message("jumpskip-cache-prefetch-stop", function()
+    offline_prefetch.stop()
 end)
 
 mp.register_script_message('jumpskip-anime-override', function(mal, episode)

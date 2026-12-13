@@ -73,6 +73,7 @@ All colors are changeable in **`modernz.conf`** or **`uosc.conf`**
   - Stores provider results on disk (`~~/cache/jumpskip` by default) and answers from the local cache first.
   - Works without an internet connection: fresh entries need no request at all, stale entries are used as a fallback when a provider fails.
   - Configurable TTL, size/age limits and a strict `cache_offline_only` mode.
+  - **Alle Intros laden**: `Shift+a` (or the menu entry) downloads intro/outro/recap data for every file in the playlist.
   - **Fully Configurable**:
   - Fine-tune timing offsets, segment toggles, provider priorities, timeouts, colors, and button positions via `script-opts/jumpskip.conf`.
 ---
@@ -148,6 +149,8 @@ cache_max_entries=2000
 cache_duration_tolerance=5
 # Never contact providers, use cache + chapters only
 cache_offline_only=no
+# Download the whole playlist into the cache (empty = no key)
+cache_prefetch_keybind=Shift+a
 ```
 
 Entries are keyed by IMDb/TMDb/TVDB/MAL ID plus season/episode when available
@@ -156,6 +159,13 @@ filename has no IDs. The providers can be triggered manually with
 `script-message reload-segments`; `script-message jumpskip-cache-stats` prints
 the cache location and hit/miss counters, `script-message jumpskip-cache-clear`
 deletes all cached files.
+
+**Download all intros:** press `Shift+a`, pick the menu entry
+**Alle Intros laden**, or run `script-message jumpskip-cache-prefetch`. Every
+file in the current playlist is resolved once and written to the cache; files
+that already have a fresh entry are skipped, and progress is shown on screen.
+`script-message jumpskip-cache-prefetch-stop` cancels a running download. The
+download stops automatically when the played file changes.
 
 ---
 
